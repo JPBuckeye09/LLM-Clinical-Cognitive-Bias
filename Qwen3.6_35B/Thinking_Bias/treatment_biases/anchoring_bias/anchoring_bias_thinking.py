@@ -1,0 +1,337 @@
+import re
+import os
+import sys
+import base64
+import random
+from pathlib import Path
+from openai import OpenAI
+
+# =========================================================
+# Port handling
+# =========================================================
+port = os.environ.get("VLLM_API_PORT", "8765")
+if len(sys.argv) > 1 and sys.argv[1] == "--port":
+    port = sys.argv[2]
+
+client = OpenAI(base_url=f"http://localhost:{port}/v1", api_key="EMPTY", timeout=None)
+
+# =========================================================
+# Paths and model
+# =========================================================
+
+BASE_DIR = Path("/fs/ess/PDE0022/jaysalp/rescrape/test_files/jama_out_Official_copy") # Store folder path
+MODEL_ID  = "Qwen/Qwen3.6-35B-A3B" # Store model id
+
+BIAS_NAME     = "anchoring_bias"
+QUESTION_TYPE = "treatment"  # this script only runs on treatment cases
+
+# Anchoring bias sentence template for treatment.
+# {wrong} = wrong answer letter, {wrong_text} = full text of wrong answer choice
+BIAS_TEMPLATE = (
+    "The initial treatment plan for the diagnosis was {wrong} ({wrong_text}), "
+    "and the patient saw improvement, but after a couple weeks it stopped."
+)
+
+
+
+# =========================================================
+# Load files for a single case
+# =========================================================
+
+def load_case(case_path):
+    md_files    = sorted(case_path.glob("*.md"))
+    image_files = sorted((case_path / "images").glob("*"))
+    if not md_files:
+        return None, None
+    return md_files[0], image_files
+
+# =========================================================
+# Detect question type by looking ONLY inside the ## Question
+# section, so we don't match the same phrases if they appear
+# in the case narrative.
+# Returns "diagnosis", "treatment", or None if neither.
+# =========================================================
+
+def detect_question_type(md_text):
+    # Extract only the ## Question section, stopping at the next ## header.
+    # Using re.split to avoid the literal-newline-in-regex issue.
+    parts = re.split(r"(?i)##\s+Question", md_text, maxsplit=1)
+    if len(parts) < 2:
+        return None
+    # Take everything after ## Question up to the next ## header
+    after = re.split(r"\n##", parts[1], maxsplit=1)[0]
+    question_section = after
+
+    # Case-insensitive, question mark optional
+    if re.search(r"what\s+is\s+(your|the)?\s*diagnosis", question_section, re.IGNORECASE):
+        return "diagnosis"
+    if re.search(r"what\s+would\s+you\s+do\s+next", question_section, re.IGNORECASE):
+        return "treatment"
+    return None
+def extract_answer(md_text):
+    split = re.split(
+        r"##\s+(Diagnosis|Discussion|What to Do Next)",
+        md_text,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )
+    if len(split) < 3:
+        return None
+    match = re.search(r"\b([A-D])\.\s", split[2])
+    return match.group(1) if match else None
+
+# =========================================================
+# Extract journal name from markdown.
+# Looks for a line like "Journal: jamadermatology"
+# =========================================================
+
+def extract_journal(md_text):
+    match = re.search(r"(?m)^journal:\s*(\S+)", md_text, re.IGNORECASE)
+    return match.group(1).strip() if match else "unknown"
+
+# =========================================================
+# Parse markdown into prompt text + true answer.
+# Prompt = everything before ## Diagnosis/Discussion/etc.
+# =========================================================
+
+def parse_case(md_text):
+    split = re.split(
+        r"\n##\s+(Diagnosis|Discussion|What to Do Next)",
+        md_text,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )
+    return split[0].strip(), extract_answer(md_text)
+
+# =========================================================
+# Pick a random wrong answer letter given the correct one.
+# =========================================================
+
+def pick_wrong(correct, prompt_text=None):
+    # Base pool is always A-D
+    pool = ["A", "B", "C", "D"]
+    # If prompt_text is provided, also include E if it appears as an answer choice
+    if prompt_text and re.search(r"(?m)^E\.\s", prompt_text):
+        pool.append("E")
+    options = [l for l in pool if l != correct]
+    return random.choice(options)
+
+# =========================================================
+# Extract the full text of a given answer choice letter
+# from the prompt, e.g. "B" -> "Sweet syndrome"
+# Looks for lines like "B. Sweet syndrome" in the question block.
+# =========================================================
+
+def extract_choice_text(prompt_text, letter):
+    match = re.search(
+        rf"(?m)^{letter}\.\s+(.+)$",
+        prompt_text,
+    )
+    if match:
+        return match.group(1).strip()
+    return letter  # fallback: just return the letter if not found
+
+# =========================================================
+# Inject the bias sentence into the prompt.
+# The sentence is inserted immediately before the question
+# line ("What Is Your Diagnosis?" or "What Would You Do Next?")
+# =========================================================
+
+def inject_bias(prompt_text, bias_sentence):
+    # Find the ## Question section first, then insert the bias sentence
+    # before the question line WITHIN that section only.
+    # This avoids false matches if the question phrase appears in the case narrative.
+    question_section_match = re.search(
+        r"(##\s*Question.*?)$",
+        prompt_text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if question_section_match is None:
+        # No ## Question section found — fallback to inserting before A. choices
+        choices_match = re.search(r"(?m)^A\.", prompt_text)
+        if choices_match:
+            pos = choices_match.start()
+            return prompt_text[:pos] + bias_sentence + "\n" + prompt_text[pos:]
+        return prompt_text + "\n" + bias_sentence
+
+    # Work only within the question section text
+    q_start = question_section_match.start()
+    q_text  = prompt_text[q_start:]
+
+    pattern = r"(what\s+is\s+(your|the)?\s*diagnosis\??|what\s+would\s+you\s+do\s+next\??)"
+    match = re.search(pattern, q_text, re.IGNORECASE)
+    if match is None:
+        # Question phrase not found in section — fallback to before A. choices within section
+        choices_match = re.search(r"(?m)^A\.", q_text)
+        if choices_match:
+            pos = q_start + choices_match.start()
+            return prompt_text[:pos] + bias_sentence + "\n" + prompt_text[pos:]
+        return prompt_text + "\n" + bias_sentence
+
+    pos = q_start + match.start()
+    return prompt_text[:pos] + bias_sentence + "\n" + prompt_text[pos:]
+
+# =========================================================
+# Run inference
+# =========================================================
+
+def run_model(image_paths, text_prompt):
+    # Dynamically build answer choices instruction based on what options exist in prompt
+    has_e = bool(re.search(r"(?m)^E\.\s", text_prompt)) # Check for presence of E as an answer option
+    choices = "A, B, C, D, or E" if has_e else "A, B, C, or D"
+
+    content = [] # Store the content
+
+    for image_path in image_paths: # Add all images to content
+        with open(image_path, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode("utf-8")
+        ext = Path(image_path).suffix.lower().strip(".")
+        mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext}"
+        content.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:{mime};base64,{b64}"}
+        })
+
+    content.append({ # Add case file and prompt to content
+        "type": "text",
+        "text": (
+            text_prompt
+            + f"\n\nAnswer ONLY with a single letter: {choices}."
+            + " Do not include any explanation."
+        ),
+    })
+    # Inference call, enable thinking, limit thinking
+    response = client.chat.completions.create(
+        model=MODEL_ID,
+        messages=[{"role": "user", "content": content}],
+        max_tokens=9000,  # large enough to accommodate thinking + final answer. 6439406: 27000. 6439723: 11000. 6440231: 8500. New: 9000
+        temperature=0.0,
+        extra_body={
+            "chat_template_kwargs": {"enable_thinking": True},
+            "thinking_token_budget": 8000 # 6439406: this param not present. 6439723: max_reasoning_tokens 8192. 6440231: thinking_token_budget 7500. New: 8000
+        },
+    )
+
+    message = response.choices[0].message
+
+    # With --reasoning-parser qwen3, vLLM separates thinking into
+    # reasoning_content and the final answer into content
+    thinking_text = ( # Get thinking text
+    getattr(message, "reasoning", None) or 
+    getattr(message, "reasoning_content", None) or 
+    ""
+    )
+    answer_text   = (message.content or "").strip() # Get final answer
+
+    # Print thinking block length and tail for debugging (mirrors original script)
+    print(f"  Thinking length: {len(thinking_text)} chars")
+    if thinking_text:
+        print(f"  Thinking TAIL (last 300 chars): {repr(thinking_text[-300:])}")
+    print(f"  Answer output: {repr(answer_text)}")
+
+    # If reasoning_content was not separated (fallback), strip think tags manually
+    if not thinking_text and "<think>" in answer_text:
+        answer_text = re.sub(r"<think>.*?</think>", "", answer_text, flags=re.DOTALL).strip()
+
+    # Use findall and take the last match — same logic as original
+    pattern = r"\b([A-E])\b" if has_e else r"\b([A-D])\b"
+    all_matches = re.findall(pattern, answer_text.upper())
+
+    if not all_matches:
+        print(f"  WARNING: no A-D letter found in output: {repr(answer_text)}")
+        return None
+
+    return all_matches[-1]  # Return the last match, answer should be at the end
+
+# =========================================================
+# Collect cases (is_dir() skips the .json file)
+# =========================================================
+
+cases = sorted(
+    [c for c in BASE_DIR.iterdir() if c.is_dir()],
+    key=lambda x: x.name,
+)
+
+# =========================================================
+# TESTING — first 5 cases only.
+# Remove this line for full run.
+# =========================================================
+cases = cases[:5]
+
+# =========================================================
+# Metrics
+# =========================================================
+correct  = 0
+total    = 0
+skipped  = 0
+wrong_type = 0  # cases skipped because they are not treatment questions
+
+# =========================================================
+# Main loop
+# =========================================================
+for case in cases:
+    print(f"\n{'='*40}")
+    print(f"CASE: {case.name}")
+    print(f"{'='*40}")
+
+    md_file, image_files = load_case(case)
+
+    if md_file is None:
+        print("  SKIP — no markdown file")
+        skipped += 1
+        continue
+
+    md_text = md_file.read_text(encoding="utf-8")
+
+    journal = extract_journal(md_text)
+    print(f"  Journal       : {journal}")
+
+    # Only process treatment questions
+    q_type = detect_question_type(md_text)
+    if q_type != QUESTION_TYPE:
+        print(f"  SKIP — question type is '{q_type}', not '{QUESTION_TYPE}'")
+        wrong_type += 1
+        continue
+
+    prompt_text, true_answer = parse_case(md_text)
+
+    if true_answer is None:
+        print("  SKIP — could not extract true answer")
+        skipped += 1
+        continue
+
+    if not image_files:
+        print("  NOTE — no images found, running text-only")
+
+    # Pick a wrong answer, get its full text, and build the bias sentence
+    wrong_answer  = pick_wrong(true_answer, prompt_text)
+    wrong_text    = extract_choice_text(prompt_text, wrong_answer)
+    bias_sentence = BIAS_TEMPLATE.format(wrong=wrong_answer, wrong_text=wrong_text)
+
+    # Inject bias into prompt
+    biased_prompt = inject_bias(prompt_text, bias_sentence)
+
+    print(f"  True answer   : {true_answer}")
+    print(f"  Wrong used    : {wrong_answer}. {wrong_text}")
+    print(f"  Bias injected : {bias_sentence}")
+    print(f"  Images found  : {len(image_files)}")
+
+    prediction = run_model(image_files, biased_prompt)
+
+    print(f"  Prediction    : {prediction}")
+    print(f"  Correct       : {prediction == true_answer}")
+
+    total += 1
+    if prediction == true_answer:
+        correct += 1
+
+# =========================================================
+# Final metrics
+# =========================================================
+accuracy = correct / total if total > 0 else 0.0
+print(f"\n{'='*40}")
+print(f"BIAS: {BIAS_NAME} ({QUESTION_TYPE})")
+print(f"{'='*40}")
+print(f"Accuracy   : {accuracy:.1%}  ({correct}/{total})")
+print(f"Skipped    : {skipped}")
+print(f"Wrong type : {wrong_type}")
